@@ -123,6 +123,7 @@ class MultiVectorAviary:
         reset_fn=None,
         action_type: str = "rpm",
         bounding_box: Optional[Tuple[float, float, float]] = None,
+        bounding_box_center: Optional[Tuple[float, float]] = None,
         mass: float = 0.027,
         kf: float = 3.16e-10,
         km: float = 7.94e-12,
@@ -158,6 +159,9 @@ class MultiVectorAviary:
         self._action_type = action_type
         self._custom_reset_fn = reset_fn
         self._bounding_box = bounding_box
+        # See MJXVectorAviary for the semantics; None centres on the origin.
+        self._bounding_box_center = (0.0, 0.0) if bounding_box_center is None \
+            else tuple(float(v) for v in bounding_box_center)
         self._num_bbox_terms: int = 1 if bounding_box is not None else 0
         self._domain_rand_fn = domain_rand_fn
         self._motor_tau = motor_tau
@@ -185,6 +189,7 @@ class MultiVectorAviary:
             kf=self.kf, km=self.km, arm_length=self.arm_length,
             max_rpm=self.max_rpm, hover_rpm=self.hover_rpm,
             differential_frac=self.differential_frac, motor_tau=self._motor_tau,
+            rotor_efficiency=jnp.ones(4),
         )
 
         self._gates_xyz_np = getattr(plugin, "gate_xyz_np", None)
@@ -255,7 +260,10 @@ class MultiVectorAviary:
             # complete new MJXState, including its own freshly-sampled
             # phys_params/motor_rpm, so these values are never actually read.
             phys_params=jax.tree_util.tree_map(
-                lambda x: jnp.broadcast_to(x, (self.num_envs, self.num_drones)), self._nominal_phys
+                lambda x: jnp.broadcast_to(
+                    x, (self.num_envs, self.num_drones) + jnp.shape(x)
+                ),
+                self._nominal_phys,
             ),
             motor_rpm=jnp.broadcast_to(self.hover_rpm, (self.num_envs, self.num_drones, 4)),
         )
@@ -343,7 +351,10 @@ class MultiVectorAviary:
 
             motor_rpm = alpha[:, None] * step_rpm_cmd + (1.0 - alpha[:, None]) * motor_rpm  # (num_drones, 4)
 
-            forces = phys.kf[:, None] * motor_rpm ** 2        # (num_drones, 4)
+            # Per-rotor failure scales delivered force, not the command; the
+            # torque rows below read these scaled forces (see PhysParams).
+            forces = (phys.kf[:, None] * motor_rpm ** 2
+                      * phys.rotor_efficiency)             # (num_drones, 4)
             total_thrust = jnp.sum(forces, axis=-1)           # (num_drones,)
 
             thrust_world = xmat[:, :, 2] * total_thrust[:, None]  # xmat @ [0,0,T] == T * z-column
@@ -384,9 +395,10 @@ class MultiVectorAviary:
         if self._bounding_box is not None:
             positions = data.xpos[body_ids]  # (num_drones, 3)
             hx, hy, hz = self._bounding_box
+            cx, cy = self._bounding_box_center
             out_of_bounds_per_agent = (
-                (jnp.abs(positions[:, 0]) > hx)
-                | (jnp.abs(positions[:, 1]) > hy)
+                (jnp.abs(positions[:, 0] - cx) > hx)
+                | (jnp.abs(positions[:, 1] - cy) > hy)
                 | (positions[:, 2] > hz)
             )
             out_of_bounds = jnp.any(out_of_bounds_per_agent)

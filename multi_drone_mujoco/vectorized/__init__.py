@@ -107,6 +107,13 @@ class PhysParams(NamedTuple):
     this field every step, which already reduces to alpha=1.0 (no lag, the
     old zero-order-hold behavior) exactly when motor_tau=0 — no separate
     branch needed.
+
+    rotor_efficiency is the only (4,)-shaped field: a per-rotor thrust
+    multiplier, ones(4) = healthy, 0 = dead rotor. Applied in _single_step
+    after the mixer, so the controller still commands all four rotors as if
+    healthy and a failed rotor simply delivers less. Body torques are
+    derived from the scaled forces, so yaw reaction torque scales with it
+    automatically.
     """
     kf: Any
     km: Any
@@ -115,6 +122,7 @@ class PhysParams(NamedTuple):
     hover_rpm: Any
     differential_frac: Any
     motor_tau: Any
+    rotor_efficiency: Any
 
 
 class MJXState(NamedTuple):
@@ -238,6 +246,7 @@ class MJXVectorAviary:
         reset_fn=None,
         action_type: str = "rpm",
         bounding_box: Optional[Tuple[float, float, float]] = None,
+        bounding_box_center: Optional[Tuple[float, float]] = None,
         mass: float = 0.027,
         kf: float = 3.16e-10,
         km: float = 7.94e-12,
@@ -245,6 +254,7 @@ class MJXVectorAviary:
         max_rpm: float = 21714.0,
         domain_rand_fn=None,
         motor_tau: float = 0.15,
+        rotor_failure_losses: Optional[Tuple[float, float, float, float]] = None,
     ):
         _check_deps()
         if plugin is None:
@@ -267,6 +277,11 @@ class MJXVectorAviary:
         self._action_type = action_type
         self._custom_reset_fn = reset_fn
         self._bounding_box = bounding_box
+        # World (x, y) the bounding-box half-extents are measured about.
+        # None centres the arena on the origin, which is only right for
+        # tracks laid out around it.
+        self._bounding_box_center = (0.0, 0.0) if bounding_box_center is None \
+            else tuple(float(v) for v in bounding_box_center)
         self._domain_rand_fn = domain_rand_fn
         self._motor_tau = motor_tau
 
@@ -280,6 +295,20 @@ class MJXVectorAviary:
         self.max_rpm = max_rpm
         self.hover_rpm = np.sqrt((self.mass * self.gravity) / (4 * self.kf))
         self.differential_frac = 0.02  # nominal mix_attitude_rpm gain — see PhysParams
+        # Pinned per-rotor power loss (0 healthy, 1 dead). Deterministic and
+        # per-run, so it belongs on the nominal rather than in domain_rand_fn:
+        # it then applies with randomization off too, which is what an eval at
+        # nominal physics for a failed-rotor specialist needs. A
+        # domain_rand_fn that samples its own rotor failure overrides it.
+        if rotor_failure_losses is None:
+            self._rotor_efficiency = jnp.ones(4)
+        else:
+            losses = jnp.asarray(rotor_failure_losses, dtype=jnp.float32)
+            if losses.shape != (4,):
+                raise ValueError(
+                    f"rotor_failure_losses must have length 4, got {losses.shape}"
+                )
+            self._rotor_efficiency = 1.0 - losses
         self._inertia_diag = jnp.array(_INERTIA_DIAG)
         # Nominal per-env dynamics — what every env uses when domain_rand_fn
         # is None, and the baseline domain_rand_fn perturbs around otherwise.
@@ -288,6 +317,7 @@ class MJXVectorAviary:
             max_rpm=self.max_rpm, hover_rpm=self.hover_rpm,
             differential_frac=self.differential_frac,
             motor_tau=self._motor_tau,
+            rotor_efficiency=self._rotor_efficiency,
         )
 
         # Gate xyz positions — needed only for XML marker generation.
@@ -341,6 +371,7 @@ class MJXVectorAviary:
         # JIT-compile core functions
         self._step_fn  = jit(vmap(self._single_step))
         self._reset_fn = jit(vmap(self._single_reset))
+        self._reset_pinned_fn = jit(vmap(self._single_reset_pinned))
 
     @property
     def observation_shape(self) -> Tuple[int, ...]:
@@ -370,8 +401,22 @@ class MJXVectorAviary:
     def action_space(self, params=None) -> "_Space":
         return self._Space((self.act_dim,))
 
+    def _apply_reset(self, state: MJXState, rngs: Any, params=None) -> MJXState:
+        """Reset every env, optionally pinning per-env dynamics.
+
+        params is None (the normal path, dynamics come from domain_rand_fn or
+        the nominal) or a PhysParams whose every leaf carries a leading
+        num_envs axis, which then replaces the sampled dynamics per env.
+        """
+        if params is None:
+            return self._reset_fn(state, rngs)
+        return self._reset_pinned_fn(state, rngs, params)
+
     def reset(self, keys: Any, params=None) -> Tuple[Any, MJXState]:
         """Reset all environments.  PureJaxRL interface: keys has shape (num_envs, 2).
+
+        params : optional per-env PhysParams override (see _apply_reset). Pass
+        the same value to step() so auto-reset keeps the pin.
 
         Returns
         -------
@@ -393,12 +438,16 @@ class MJXVectorAviary:
             # Placeholders only — _reset_fn (_single_reset) below returns a
             # complete new MJXState, including its own freshly-sampled
             # phys_params/motor_rpm, so these values are never actually read.
+            # Broadcast keeps each leaf's own trailing shape, so the (4,)
+            # rotor_efficiency lands as (num_envs, 4) like every scalar
+            # field lands as (num_envs,).
             phys_params=jax.tree_util.tree_map(
-                lambda x: jnp.broadcast_to(x, (self.num_envs,)), self._nominal_phys
+                lambda x: jnp.broadcast_to(x, (self.num_envs,) + jnp.shape(x)),
+                self._nominal_phys,
             ),
             motor_rpm=jnp.broadcast_to(self.hover_rpm, (self.num_envs, 4)),
         )
-        state = self._reset_fn(state, rngs)
+        state = self._apply_reset(state, rngs, params)
         obs = vmap(self._task.get_obs)(
             state.mjx_data, state.task_state, motor_rpm=state.motor_rpm, phys_params=state.phys_params
         )
@@ -446,7 +495,10 @@ class MJXVectorAviary:
             is_crash = done & ~is_grace
             reward = jnp.where(is_crash, reward + self._death_cost, reward)
 
-        reset_state = self._reset_fn(next_state, keys)
+        # Auto-reset honors the same per-env override reset() was given, so a
+        # mid-episode death does not silently re-randomize a pinned env back
+        # to a domain_rand_fn draw.
+        reset_state = self._apply_reset(next_state, keys, params)
         reset_obs = vmap(self._task.get_obs)(
             reset_state.mjx_data, reset_state.task_state,
             motor_rpm=reset_state.motor_rpm, phys_params=reset_state.phys_params,
@@ -514,7 +566,11 @@ class MJXVectorAviary:
             # zero-order-hold behavior — same formula, no branch needed.
             motor_rpm = alpha * step_rpm_cmd + (1.0 - alpha) * motor_rpm
 
-            forces = phys.kf * motor_rpm ** 2
+            # Per-rotor failure scales the delivered force, not the command:
+            # the mixer above already ran as if every rotor were healthy.
+            # tau_x/tau_y/tau_z below all read these scaled forces, so the
+            # lost yaw reaction torque comes out automatically.
+            forces = phys.kf * motor_rpm ** 2 * phys.rotor_efficiency
             total_thrust = jnp.sum(forces)
             thrust_world = xmat @ jnp.array([0.0, 0.0, total_thrust])
 
@@ -555,9 +611,10 @@ class MJXVectorAviary:
         if self._bounding_box is not None:
             pos = data.xpos[_BODY_ID]
             hx, hy, hz = self._bounding_box
+            cx, cy = self._bounding_box_center
             out_of_bounds = (
-                (jnp.abs(pos[0]) > hx)
-                | (jnp.abs(pos[1]) > hy)
+                (jnp.abs(pos[0] - cx) > hx)
+                | (jnp.abs(pos[1] - cy) > hy)
                 | (pos[2] > hz)
             )
             extra_done = extra_done | out_of_bounds
@@ -662,6 +719,21 @@ class MJXVectorAviary:
             # own weight, which motor_tau > 0 would otherwise make look like
             # a near-guaranteed crash in the first few steps.
             motor_rpm=jnp.full((4,), phys_params.hover_rpm),
+        )
+
+    def _single_reset_pinned(self, state: MJXState, rng: Any,
+                              phys_override: PhysParams) -> MJXState:
+        """_single_reset with this env's dynamics pinned to phys_override.
+
+        Replaces the whole PhysParams rather than merging field by field: the
+        callers that need this (per-policy eval at a fixed rotor failure) run
+        with domain_rand_fn off, so there is no sampled draw worth keeping.
+        motor_rpm is re-derived from the override's own hover point.
+        """
+        reset_state = self._single_reset(state, rng)
+        return reset_state._replace(
+            phys_params=phys_override,
+            motor_rpm=jnp.full((4,), phys_override.hover_rpm),
         )
 
     def _generate_xml(self, plugin) -> str:
