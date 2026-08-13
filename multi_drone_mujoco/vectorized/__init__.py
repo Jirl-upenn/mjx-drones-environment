@@ -34,7 +34,7 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 import numpy as np
 
 from .plugins import TaskPlugin
-from multi_drone_mujoco.utils.mixer import mix_attitude_rpm, mix_rpm_action
+from multi_drone_mujoco.utils.mixer import mix_attitude_rpm, mix_ctbr_rpm, mix_rpm_action
 
 # Lazy imports for JAX/MJX (only required at runtime)
 _JAX_AVAILABLE = False
@@ -141,6 +141,12 @@ class MJXState(NamedTuple):
     motor_rpm: Any          # (num_envs, 4) float32 — actual (lagged) per-motor RPM;
                              # see motor_tau in __init__. Equals the commanded RPM
                              # exactly, every substep, when motor_tau=0 (the default).
+    # Rate-PID state for action_type="ctbr"; unused (and left at zero) by the
+    # open-loop "rpm"/"attitude" mixers. Both are (num_envs, 3) in body frame
+    # and persist across control steps — the integral is what cancels a
+    # standing torque bias, so resetting it per step would defeat it.
+    omega_err_integral: Any = 0.0
+    prev_omega_meas: Any = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -191,10 +197,12 @@ class MJXVectorAviary:
         Nominal drone dynamics constants. Default to the Crazyflie 2.x values
         this module was built around; override to simulate a different
         drone platform without editing this file.
-    action_type : {"rpm", "attitude"}
+    action_type : {"rpm", "attitude", "ctbr"}
         "rpm": direct per-motor command (mix_rpm_action). "attitude": fixed-gain
         thrust + roll/pitch/yaw_rate differential mixer with no feedback
-        (mix_attitude_rpm).
+        (mix_attitude_rpm). "ctbr": thrust + desired body rates through a
+        closed-loop rate PID and an inverse mixer over the full motor range
+        (mix_ctbr_rpm), ticked once per physics substep.
     domain_rand_fn : callable or None
         ``(rng, nominal: PhysParams) -> PhysParams`` called once per env,
         per episode reset (inside vmap, same as reset_fn but independent of
@@ -255,6 +263,10 @@ class MJXVectorAviary:
         domain_rand_fn=None,
         motor_tau: float = 0.15,
         rotor_failure_losses: Optional[Tuple[float, float, float, float]] = None,
+        ctbr_thrust_to_weight: float = 3.15,
+        ctbr_kp: float = 250.0,
+        ctbr_ki: float = 500.0,
+        ctbr_kd: float = 2.5,
     ):
         _check_deps()
         if plugin is None:
@@ -270,9 +282,9 @@ class MJXVectorAviary:
         self.ctrl_freq = ctrl_freq
         self.sim_steps_per_ctrl = sim_freq // ctrl_freq
 
-        if action_type not in ("rpm", "attitude"):
+        if action_type not in ("rpm", "attitude", "ctbr"):
             raise ValueError(
-                f"action_type must be 'rpm' or 'attitude', got {action_type!r}"
+                f"action_type must be 'rpm', 'attitude' or 'ctbr', got {action_type!r}"
             )
         self._action_type = action_type
         self._custom_reset_fn = reset_fn
@@ -310,6 +322,35 @@ class MJXVectorAviary:
                 )
             self._rotor_efficiency = 1.0 - losses
         self._inertia_diag = jnp.array(_INERTIA_DIAG)
+
+        # Rate-PID constants for action_type="ctbr", carried over unchanged
+        # from the retired brax racing env's MotorDynamics. Gains are in
+        # angular-acceleration units (the PID output is multiplied by the
+        # inertia to get a moment), so they transfer as long as the inertia
+        # matches -- it does. Env-level rather than PhysParams fields: the
+        # retired env randomized them, but nothing here does yet, and adding
+        # them to PhysParams would change that struct for every action type.
+        # ctbr_kp/ki/kd are the roll/pitch gains; yaw follows the retired env's
+        # own ratios (kp 120/250, ki 16.7/500, kd 0) so the "stiff in roll/pitch,
+        # deliberately soft in yaw" split survives any retune. The defaults
+        # reproduce that env exactly. Gains must be matched to motor_tau: the
+        # rate loop is L(s) = kp/(s(motor_tau s + 1)), so kp = sqrt(2)/motor_tau
+        # is the 45-degree phase-margin choice (250 <-> tau 0.005, and the
+        # discrete loop additionally needs kp * sim_dt well under 1).
+        self._kp_omega = jnp.array([ctbr_kp, ctbr_kp, ctbr_kp * 120.0 / 250.0])
+        self._ki_omega = jnp.array([ctbr_ki, ctbr_ki, ctbr_ki * 16.70 / 500.0])
+        self._kd_omega = jnp.array([ctbr_kd, ctbr_kd, 0.0])
+        self._i_limits = jnp.array([33.3, 33.3, 166.7])
+        self._body_rate_scale = jnp.array(
+            [100.0 * np.pi / 180.0, 100.0 * np.pi / 180.0, 200.0 * np.pi / 180.0]
+        )
+        # Collective map for "ctbr": thrust = thrust_scale * (action[0] + 1), so
+        # action[0]=0 commands half of ctbr_thrust_to_weight, i.e. well above
+        # hover. Deliberately not the hover-centred map the other action types
+        # use -- see mix_ctbr_rpm. 3.15 is the retired env's own value, and it
+        # exceeds what the motors can deliver (4*kf*max_rpm^2 / weight), so the
+        # top of the thrust channel saturates exactly as it did there.
+        self._ctbr_thrust_scale = 0.5 * self.mass * self.gravity * ctbr_thrust_to_weight
         # Nominal per-env dynamics — what every env uses when domain_rand_fn
         # is None, and the baseline domain_rand_fn perturbs around otherwise.
         self._nominal_phys = PhysParams(
@@ -446,6 +487,8 @@ class MJXVectorAviary:
                 self._nominal_phys,
             ),
             motor_rpm=jnp.broadcast_to(self.hover_rpm, (self.num_envs, 4)),
+            omega_err_integral=jnp.zeros((self.num_envs, 3)),
+            prev_omega_meas=jnp.zeros((self.num_envs, 3)),
         )
         state = self._apply_reset(state, rngs, params)
         obs = vmap(self._task.get_obs)(
@@ -542,6 +585,11 @@ class MJXVectorAviary:
                 jnp, action, phys.hover_rpm, phys.max_rpm,
                 differential_frac=phys.differential_frac,
             )
+        elif self._action_type == "ctbr":
+            # Recomputed inside the substep loop below: the rate PID reads the
+            # current body rate, so unlike the open-loop mixers there is no
+            # single command to hoist out of the scan.
+            rpm_cmd = None
         else:  # "rpm"
             rpm_cmd = mix_rpm_action(jnp, action, phys.hover_rpm, phys.max_rpm)
 
@@ -554,9 +602,23 @@ class MJXVectorAviary:
         alpha = sim_dt / (phys.motor_tau + sim_dt)
 
         def _physics_step(carry, _):
-            d, motor_rpm = carry
+            d, motor_rpm, integ, prev_omega = carry
             xmat = d.xmat[_BODY_ID].reshape(3, 3)
-            step_rpm_cmd = rpm_cmd
+            if self._action_type == "ctbr":
+                # cvel's angular part is world-frame; the rate loop and the
+                # policy's rate command are both body-frame (same convention
+                # as the l2f/asymm observation functions).
+                omega_b = xmat.T @ d.cvel[_BODY_ID, :3]
+                step_rpm_cmd, integ, prev_omega = mix_ctbr_rpm(
+                    jnp, action, omega_b, integ, prev_omega, sim_dt,
+                    thrust_scale=self._ctbr_thrust_scale, max_rpm=phys.max_rpm,
+                    kf=phys.kf, km=phys.km, arm_length=phys.arm_length,
+                    inertia_diag=self._inertia_diag,
+                    kp=self._kp_omega, ki=self._ki_omega, kd=self._kd_omega,
+                    i_limit=self._i_limits, body_rate_scale=self._body_rate_scale,
+                )
+            else:
+                step_rpm_cmd = rpm_cmd
 
             # First-order motor lag, integrated at the physics rate (not the
             # control rate): a real motor's RPM moves continuously toward
@@ -586,11 +648,11 @@ class MJXVectorAviary:
             d = d.replace(xfrc_applied=xfrc)
 
             d = mjx.step(self._mjx_model, d)
-            return (d, motor_rpm), None
+            return (d, motor_rpm, integ, prev_omega), None
 
-        (data, motor_rpm), _ = lax.scan(
+        (data, motor_rpm, omega_err_integral, prev_omega_meas), _ = lax.scan(
             _physics_step,
-            (data, state.motor_rpm),
+            (data, state.motor_rpm, state.omega_err_integral, state.prev_omega_meas),
             None, length=self.sim_steps_per_ctrl,
         )
 
@@ -648,6 +710,8 @@ class MJXVectorAviary:
             # phys_params it evolves every step (that's the whole point of
             # modeling lag), so it's *not* reset to a fixed value here.
             motor_rpm=motor_rpm,
+            omega_err_integral=omega_err_integral,
+            prev_omega_meas=prev_omega_meas,
         )
         return new_state, obs, reward, done
 
@@ -719,6 +783,11 @@ class MJXVectorAviary:
             # own weight, which motor_tau > 0 would otherwise make look like
             # a near-guaranteed crash in the first few steps.
             motor_rpm=jnp.full((4,), phys_params.hover_rpm),
+            # Fresh episode, so the rate PID starts with no accumulated bias.
+            # The zero prev_omega also trips mix_ctbr_rpm's first-tick guard,
+            # which is what suppresses the derivative kick on step 1.
+            omega_err_integral=jnp.zeros(3),
+            prev_omega_meas=jnp.zeros(3),
         )
 
     def _single_reset_pinned(self, state: MJXState, rng: Any,
