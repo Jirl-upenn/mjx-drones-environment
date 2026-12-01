@@ -123,6 +123,8 @@ class PhysParams(NamedTuple):
     differential_frac: Any
     motor_tau: Any
     rotor_efficiency: Any
+    # Optional (6,) world-frame body wrench [force, torque] added every substep.
+    ext_wrench: Any = None
 
 
 class MJXState(NamedTuple):
@@ -645,6 +647,8 @@ class MJXVectorAviary:
             xfrc = jnp.zeros_like(d.xfrc_applied)
             xfrc = xfrc.at[_BODY_ID, :3].set(thrust_world)
             xfrc = xfrc.at[_BODY_ID, 3:].set(torque_world)
+            if phys.ext_wrench is not None:
+                xfrc = xfrc.at[_BODY_ID].add(phys.ext_wrench)
             d = d.replace(xfrc_applied=xfrc)
 
             d = mjx.step(self._mjx_model, d)
